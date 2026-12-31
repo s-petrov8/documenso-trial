@@ -1,0 +1,115 @@
+# Builds Documenso from the pushed commit, runs its Playwright tests in seven parts, as Documenso's
+# own CI does, and uploads the evidence the failure analyser reads for each part.
+name: Trial suite
+
+on:
+    push:
+        branches: ['trial-**', 'proof-**']
+
+permissions:
+    contents: read
+
+jobs:
+    build:
+        name: Build app
+        runs-on: ubuntu-22.04
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - name: Copy env
+              run: cp .env.example .env
+
+            - uses: ./.github/actions/node-install
+
+            - name: Build app
+              run: npm run build -w @documenso/remix
+
+            # A cache, not an artifact: the analyser downloads every artifact of a build.
+            - uses: actions/cache/save@v4
+              with:
+                  path: apps/remix/build
+                  key: remix-build-${{ github.run_id }}
+
+    suite:
+        name: Tests (${{ matrix.name }})
+        needs: build
+        runs-on: ubuntu-22.04
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - { part: 1, name: api, args: --project=api --project=license }
+                    - { part: 2, name: ui-1, args: --project=ui --shard=1/6 }
+                    - { part: 3, name: ui-2, args: --project=ui --shard=2/6 }
+                    - { part: 4, name: ui-3, args: --project=ui --shard=3/6 }
+                    - { part: 5, name: ui-4, args: --project=ui --shard=4/6 }
+                    - { part: 6, name: ui-5, args: --project=ui --shard=5/6 }
+                    - { part: 7, name: ui-6, args: --project=ui --shard=6/6 }
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - name: Copy env
+              run: cp .env.example .env
+
+            - uses: ./.github/actions/node-install
+
+            - name: Start services
+              run: npm run dx:up
+
+            - uses: ./.github/actions/playwright-install
+
+            - uses: actions/cache/restore@v4
+              with:
+                  path: apps/remix/build
+                  key: remix-build-${{ github.run_id }}
+                  fail-on-cache-miss: true
+
+            - name: Create the database
+              run: npm run prisma:migrate-dev
+
+            - name: Seed the database
+              run: npm run prisma:seed
+
+            # All failures are shown (Documenso's CI stops at the first), with 2 retries instead of 4.
+            - name: Run Playwright tests
+              run: npm run test:e2e -w @documenso/app-tests
+              env:
+                  E2E_PLAYWRIGHT_ARGS: ${{ matrix.args }} --max-failures=0 --retries=2 --reporter=list,json,html
+                  PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ github.workspace }}/packages/app-tests/json-report/results.json
+                  PLAYWRIGHT_HTML_OUTPUT_DIR: ${{ github.workspace }}/packages/app-tests/playwright-report
+                  PLAYWRIGHT_HTML_OPEN: never
+                  NEXT_PRIVATE_SIGNING_LOCAL_FILE_PATH: ./example/cert.p12
+                  DANGEROUS_BYPASS_RATE_LIMITS: 'true'
+                  NEXT_PRIVATE_WEBHOOK_SSRF_BYPASS_HOSTS: 127.0.0.1
+
+            # The log's own times are numbers, so each line gets a readable time in front.
+            - name: Save the app log
+              if: ${{ !cancelled() }}
+              run: |
+                  mkdir -p app-logs
+                  if [[ -f apps/remix/logs.json ]]; then
+                      jq -Rr '. as $line | (fromjson? // {}) | if type == "object" and (.time | type) == "number"
+                          then (.time / 1000 | floor | todate | rtrimstr("Z")) + "." + ("00" + (.time % 1000 | tostring))[-3:] + "Z " + $line
+                          else $line end' apps/remix/logs.json > app-logs/documenso.log
+                  else
+                      echo "::warning::Documenso wrote no apps/remix/logs.json"
+                  fi
+
+            - name: Upload evidence
+              if: ${{ !cancelled() }}
+              uses: s-petrov8/why-is-my-test-red/.github/actions/upload-evidence@v0.4.0
+              with:
+                  app-repo: ${{ github.server_url }}/${{ github.repository }}
+                  app-ref: ${{ github.ref_name }}
+                  app-sha: ${{ github.sha }}
+                  run: ${{ matrix.part }}
+                  json-report: packages/app-tests/json-report/results.json
+                  html-report: packages/app-tests/playwright-report
+                  test-results: packages/app-tests/test-results
+                  app-logs: app-logs
