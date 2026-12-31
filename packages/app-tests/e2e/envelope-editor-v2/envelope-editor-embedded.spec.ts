@@ -1,5 +1,6 @@
 import { NEXT_PUBLIC_WEBAPP_URL } from '@documenso/lib/constants/app';
 import { createApiToken } from '@documenso/lib/server-only/public-api/create-api-token';
+import { DEFAULT_EMBEDDED_EDITOR_CONFIG } from '@documenso/lib/types/envelope-editor';
 import { nanoid } from '@documenso/lib/universal/id';
 import { mapSecondaryIdToDocumentId } from '@documenso/lib/utils/envelope';
 import { prisma } from '@documenso/prisma';
@@ -437,12 +438,46 @@ test.describe('embedded edit - envelope version', () => {
 
     await page.goto(`/embed/v2/authoring/envelope/edit/${legacyDocument.id}?token=${encodeURIComponent(presignToken)}`);
 
-    await expect(page).toHaveURL(/\/embed\/v2\/authoring\/error\/not-found/);
+    await expect(page).toHaveURL(/\/embed\/v2\/authoring\/error\/version-mismatch/);
+    await expect(page.getByRole('heading', { name: 'Editor version mismatch' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Documents' })).not.toBeVisible();
   });
 });
 
 test.describe('embedded edit', () => {
+  test('opens the first enabled step when the upload step is disabled', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openEmbeddedEnvelopeEditor(page, {
+      mode: 'edit',
+      envelopeType: 'DOCUMENT',
+      features: {
+        ...DEFAULT_EMBEDDED_EDITOR_CONFIG,
+        general: {
+          ...DEFAULT_EMBEDDED_EDITOR_CONFIG.general,
+          allowUploadAndRecipientStep: false,
+        },
+      },
+    });
+
+    const fields = page.getByTestId('envelope-editor-mobile-step-addFields');
+    const documentCards = page.getByRole('group', { name: 'Documents', exact: true });
+    await expect(fields).toHaveAttribute('aria-current', 'step');
+    await expect(documentCards).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Add Recipients' })).toHaveCount(0);
+
+    const url = new URL(page.url());
+    url.searchParams.set('step', 'upload');
+    await page.goto(url.href);
+    await expect(fields).toHaveAttribute('aria-current', 'step');
+    await expect(documentCards).toBeVisible();
+
+    const preview = page.getByTestId('envelope-editor-mobile-step-preview');
+    await preview.click();
+    await expect(preview).toHaveAttribute('aria-current', 'step');
+    await page.reload();
+    await expect(preview).toHaveAttribute('aria-current', 'step');
+  });
+
   test('cssVars and css respect embedAuthoringWhiteLabel flag', async ({ page }) => {
     const surface = await openEmbeddedEnvelopeEditor(page, {
       envelopeType: 'TEMPLATE',

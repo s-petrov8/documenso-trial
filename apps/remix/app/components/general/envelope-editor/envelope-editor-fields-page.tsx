@@ -27,7 +27,6 @@ import { getOverlappingFieldPairs } from '@documenso/lib/utils/fields-overlap';
 import { canRecipientFieldsBeModified } from '@documenso/lib/utils/recipients';
 import { AnimateGenericFadeInOut } from '@documenso/ui/components/animate/animate-generic-fade-in-out';
 import type { FieldGroupAutoCompleteOption } from '@documenso/ui/components/field/field-group-autocomplete-input';
-import { cn } from '@documenso/ui/lib/utils';
 import { Alert, AlertDescription, AlertTitle } from '@documenso/ui/primitives/alert';
 import { Button } from '@documenso/ui/primitives/button';
 import { Separator } from '@documenso/ui/primitives/separator';
@@ -37,18 +36,19 @@ import { msg } from '@lingui/core/macro';
 import { useLingui } from '@lingui/react';
 import { Trans } from '@lingui/react/macro';
 import { DocumentStatus, FieldType, RecipientRole } from '@prisma/client';
+import * as Dialog from '@radix-ui/react-dialog';
 import { TabsList, TabsTrigger } from '@radix-ui/react-tabs';
 import {
   AlertTriangleIcon,
   FileTextIcon,
   LayoutGridIcon,
-  MousePointerClickIcon,
   MousePointerIcon,
   PencilIcon,
+  PlusIcon,
   SparklesIcon,
   XIcon,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, type RefObject, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useRevalidator, useSearchParams } from 'react-router';
 import { isDeepEqual } from 'remeda';
 import { match } from 'ts-pattern';
@@ -78,10 +78,19 @@ import { EnvelopePdfViewer } from '~/components/general/pdf-viewer/envelope-pdf-
 import { useCurrentTeam } from '~/providers/team';
 import { ContentImageUploadDialog } from './content-image-upload-dialog';
 import { ContentSettingsFormProvider } from './content-settings-form-provider';
-import { EnvelopeEditorContentDragDrop } from './envelope-editor-content-drag-drop';
-import { EnvelopeEditorFieldDragDrop } from './envelope-editor-fields-drag-drop';
+import {
+  type ContentDragDropItem,
+  EnvelopeEditorContentDragDrop,
+  EnvelopeEditorContentPlacement,
+} from './envelope-editor-content-drag-drop';
+import {
+  EnvelopeEditorFieldDragDrop,
+  EnvelopeEditorFieldPlacement,
+  type FieldDragDropItem,
+} from './envelope-editor-fields-drag-drop';
 import { EnvelopeEditorFieldsPageRenderer } from './envelope-editor-fields-page-renderer';
 import { EnvelopeEditorInvalidDirectTemplateAlert } from './envelope-editor-invalid-direct-template-alert';
+import { EnvelopeEditorMobileDocumentRow } from './envelope-editor-mobile-document-row';
 import { EnvelopeRendererFileSelector } from './envelope-file-selector';
 import { EnvelopeRecipientSelector } from './envelope-recipient-selector';
 
@@ -107,12 +116,18 @@ const ContentSettingsTypeTranslations: Record<EnvelopeContentType, MessageDescri
   [EnvelopeContentType.IMAGE]: msg`Image Settings`,
 };
 
-export const EnvelopeEditorFieldsPage = () => {
+type PendingPlacement = { kind: 'field'; item: FieldDragDropItem } | { kind: 'content'; item: ContentDragDropItem };
+
+type EnvelopeEditorFieldsPageProps = {
+  isDesktop: boolean;
+};
+
+export const EnvelopeEditorFieldsPage = ({ isDesktop }: EnvelopeEditorFieldsPageProps) => {
   const [searchParams] = useSearchParams();
 
   const team = useCurrentTeam();
 
-  const scrollableContainerRef = useRef<HTMLDivElement>(null);
+  const $scrollableContainer = useRef<HTMLDivElement>(null);
 
   const {
     envelope,
@@ -122,24 +137,53 @@ export const EnvelopeEditorFieldsPage = () => {
     editorConfig,
     selectedEditorTab,
     setSelectedEditorTab,
+    setIsPlacingItem,
   } = useCurrentEnvelopeEditor();
 
-  const { currentEnvelopeItem, setCurrentEnvelopeItem, viewerControls } = useCurrentEnvelopeRender();
+  const { currentEnvelopeItem, viewerControls } = useCurrentEnvelopeRender();
 
   const { _ } = useLingui();
-
-  // Fields are hidden on the contents tab so the page reads as the document itself.
-  const onEditorTabChange = (tab: EnvelopeEditorTab) => {
-    setSelectedEditorTab(tab);
-    viewerControls.setFieldsVisibility(tab === 'contents' ? 'hidden' : 'visible');
-    viewerControls.setContentsVisibility('visible');
-  };
 
   const [isAiFieldDialogOpen, setIsAiFieldDialogOpen] = useState(false);
   const [isAiEnableDialogOpen, setIsAiEnableDialogOpen] = useState(false);
   const { revalidate } = useRevalidator();
 
   const [isMobileFieldsPanelOpen, setIsMobileFieldsPanelOpen] = useState(false);
+  const fieldsPanelId = useId();
+  const $fieldsPanelTrigger = useRef<HTMLButtonElement>(null);
+  const [pendingPlacement, setPendingPlacement] = useState<PendingPlacement | null>(null);
+  const isPlacing = pendingPlacement !== null;
+  const cancelPlacement = useCallback(() => setPendingPlacement(null), []);
+
+  useEffect(() => {
+    setIsPlacingItem(isPlacing);
+
+    return () => setIsPlacingItem(false);
+  }, [isPlacing, setIsPlacingItem]);
+
+  useEffect(() => {
+    if (!isPlacing) {
+      return;
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        cancelPlacement();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isPlacing, cancelPlacement]);
+
+  // Fields are hidden on the contents tab so the page reads as the document itself.
+  const onEditorTabChange = (tab: EnvelopeEditorTab) => {
+    cancelPlacement();
+    setSelectedEditorTab(tab);
+    viewerControls.setFieldsVisibility(tab === 'contents' ? 'hidden' : 'visible');
+    viewerControls.setContentsVisibility('visible');
+  };
 
   const envelopeItemPermissions = useMemo(
     () => getEnvelopeItemPermissions(envelope, envelope.recipients),
@@ -297,6 +341,8 @@ export const EnvelopeEditorFieldsPage = () => {
   }, []);
 
   useEffect(() => {
+    cancelPlacement();
+
     if (editorFields.selectedField && editorFields.selectedField.envelopeItemId !== currentEnvelopeItem?.id) {
       editorFields.setSelectedField(null);
     }
@@ -325,53 +371,86 @@ export const EnvelopeEditorFieldsPage = () => {
   };
 
   const { allowContents } = editorConfig.actions;
+  const hasFieldsPanel = currentEnvelopeItem !== null && envelope.recipients.length > 0;
+  const canEditDocument = Boolean(editorConfig.envelopeItems?.allowReplace && envelopeItemPermissions.canFileBeChanged);
 
   if (!editorConfig.general.allowAddFieldsStep) {
     return null;
   }
 
+  const documentSelector = (
+    <EnvelopeRendererFileSelector
+      className="px-0"
+      compact={!isDesktop}
+      fields={editorFields.localFields}
+      renderItemAction={
+        canEditDocument
+          ? (item) => (
+              <EnvelopeItemEditDialog
+                envelopeItem={item}
+                allowConfigureTitle={editorConfig.envelopeItems?.allowConfigureTitle ?? false}
+                trigger={
+                  <button
+                    type="button"
+                    aria-label={_(msg`Edit ${item.title}`)}
+                    data-testid={`envelope-item-edit-button-${item.id}`}
+                    className="relative grid w-9 shrink-0 cursor-pointer place-items-center rounded-[inherit] text-muted-foreground hover:text-foreground md:mr-1 md:w-11"
+                  >
+                    {currentEnvelopeItem?.id === item.id && (
+                      <span
+                        aria-hidden
+                        className="hidden size-2 rounded-full bg-green-500 transition-opacity group-focus-within:opacity-0 group-hover:opacity-0 md:[@media(pointer:fine)]:block"
+                      />
+                    )}
+                    <PencilIcon className="absolute size-4 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 md:size-3.5 md:[@media(pointer:fine)]:opacity-0" />
+                  </button>
+                }
+              />
+            )
+          : undefined
+      }
+    />
+  );
+
   return (
     <>
       {/* Never keyed: remounting it would remount the PDF viewer beneath it. */}
       <ContentSettingsFormProvider content={selectedContent ?? null}>
-        <div className="relative flex h-full">
-          <div
-            className="flex h-full w-full flex-col overflow-x-auto overflow-y-auto px-2"
-            ref={scrollableContainerRef}
-          >
-            {/* Horizontal envelope item selector */}
-            <EnvelopeRendererFileSelector
-              className="px-0"
-              fields={editorFields.localFields}
-              renderItemAction={
-                editorConfig.envelopeItems !== null &&
-                editorConfig.envelopeItems.allowReplace &&
-                envelopeItemPermissions.canFileBeChanged
-                  ? (item) => (
-                      <div className="relative flex h-5 w-5 flex-shrink-0 items-center justify-center">
-                        <div
-                          className={cn('h-2 w-2 rounded-full transition-opacity duration-150 group-hover:opacity-0', {
-                            'bg-green-500': currentEnvelopeItem?.id === item.id,
-                          })}
-                        />
-                        <EnvelopeItemEditDialog
-                          envelopeItem={item}
-                          allowConfigureTitle={editorConfig.envelopeItems?.allowConfigureTitle ?? false}
-                          trigger={
-                            <span
-                              className="absolute inset-0 flex cursor-pointer items-center justify-center opacity-0 transition-opacity duration-150 group-hover:opacity-100"
-                              onClick={(e) => e.stopPropagation()}
-                              data-testid={`envelope-item-edit-button-${item.id}`}
-                            >
-                              <PencilIcon className="h-3.5 w-3.5" />
-                            </span>
-                          }
-                        />
-                      </div>
-                    )
-                  : undefined
-              }
-            />
+        <div className="relative flex h-full flex-col md:flex-row">
+          {!isDesktop && currentEnvelopeItem && (
+            <EnvelopeEditorMobileDocumentRow
+              placementLabel={pendingPlacement ? _(pendingPlacement.item.name) : null}
+              showPlacementRecipient={pendingPlacement?.kind === 'field'}
+              onCancel={cancelPlacement}
+              cancelRef={$fieldsPanelTrigger}
+            >
+              {documentSelector}
+              {hasFieldsPanel && (
+                <Button
+                  ref={isPlacing ? undefined : $fieldsPanelTrigger}
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-10 gap-1.5 justify-self-start bg-background px-3 text-foreground"
+                  aria-haspopup="dialog"
+                  aria-controls={fieldsPanelId}
+                  aria-expanded={isMobileFieldsPanelOpen}
+                  onClick={() => {
+                    if (selectedEditorTab !== 'fields') {
+                      onEditorTabChange('fields');
+                    }
+                    setIsMobileFieldsPanelOpen(true);
+                  }}
+                >
+                  <PlusIcon className="size-4" />
+                  <Trans>Add field</Trans>
+                </Button>
+              )}
+            </EnvelopeEditorMobileDocumentRow>
+          )}
+
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto px-2" ref={$scrollableContainer}>
+            {isDesktop && documentSelector}
 
             <EnvelopeEditorInvalidDirectTemplateAlert />
 
@@ -391,9 +470,11 @@ export const EnvelopeEditorFieldsPage = () => {
                     </AlertDescription>
                   </div>
 
-                  <Button variant="outline" onClick={() => void navigateToStep('upload')}>
-                    <Trans>Add Recipients</Trans>
-                  </Button>
+                  {editorConfig.general.allowUploadAndRecipientStep && (
+                    <Button variant="outline" onClick={() => navigateToStep('upload')}>
+                      <Trans>Add Recipients</Trans>
+                    </Button>
+                  )}
                 </Alert>
               )}
 
@@ -423,7 +504,7 @@ export const EnvelopeEditorFieldsPage = () => {
               {currentEnvelopeItem !== null ? (
                 <EnvelopePdfViewer
                   customPageRenderer={EnvelopeEditorFieldsPageRenderer}
-                  scrollParentRef={scrollableContainerRef}
+                  scrollParentRef={$scrollableContainer}
                   errorMessage={PDF_VIEWER_ERROR_MESSAGES.editor}
                   toolbar={allowContents ? ['zoom', 'fields', 'contents'] : ['zoom', 'fields']}
                 />
@@ -441,61 +522,21 @@ export const EnvelopeEditorFieldsPage = () => {
             </div>
           </div>
 
-          {/* Right Section - Form Fields Panel */}
-          {currentEnvelopeItem && envelope.recipients.length > 0 && (
+          {hasFieldsPanel && (
             <>
-              {/* Leave room for the PDF toolbar at the bottom of the viewer. */}
-              <Button
-                type="button"
-                aria-expanded={isMobileFieldsPanelOpen}
-                className="absolute right-4 bottom-20 z-30 shadow-lg md:hidden"
-                onClick={() => setIsMobileFieldsPanelOpen(true)}
+              <FieldsPanel
+                isDesktop={isDesktop}
+                id={fieldsPanelId}
+                open={isMobileFieldsPanelOpen}
+                onOpenChange={setIsMobileFieldsPanelOpen}
+                triggerRef={$fieldsPanelTrigger}
               >
-                <MousePointerClickIcon className="mr-2 h-4 w-4" />
-                <Trans>Fields</Trans>
-              </Button>
-
-              {isMobileFieldsPanelOpen && (
-                <div
-                  role="presentation"
-                  className="fixed inset-0 z-40 bg-background/80 backdrop-blur-sm md:hidden"
-                  onClick={() => setIsMobileFieldsPanelOpen(false)}
-                />
-              )}
-
-              {/*
-               * Always mounted and toggled with CSS rather than a Sheet/Drawer: the field
-               * palette registers window-level mouse listeners that must survive the panel
-               * closing mid click-to-place, and unmounting would also double-mount the field
-               * settings forms and AI dialogs. `invisible` keeps the closed overlay out of
-               * the tab order and accessibility tree.
-               */}
-              <div
-                className={cn(
-                  'fixed inset-y-0 right-0 z-50 w-80 max-w-[85vw] overflow-y-auto border-border border-l bg-background py-4 transition-[transform,visibility] duration-200',
-                  isMobileFieldsPanelOpen ? 'translate-x-0 shadow-xl' : 'invisible translate-x-full',
-                  'md:visible md:sticky md:top-0 md:z-auto md:h-full md:w-80 md:max-w-none md:flex-shrink-0 md:translate-x-0 md:transform-none md:py-2 md:shadow-none md:transition-none',
-                )}
-              >
-                <div className="mb-4 flex items-center justify-between px-4 md:hidden">
-                  <h3 className="font-semibold text-foreground text-sm">
-                    <Trans>Fields</Trans>
-                  </h3>
-
-                  <Button variant="ghost" size="sm" onClick={() => setIsMobileFieldsPanelOpen(false)}>
-                    <XIcon className="h-4 w-4" />
-                    <span className="sr-only">
-                      <Trans>Close</Trans>
-                    </span>
-                  </Button>
-                </div>
-
                 <Tabs
                   value={selectedEditorTab}
                   onValueChange={(value) => onEditorTabChange(value as EnvelopeEditorTab)}
                 >
                   {allowContents && (
-                    <TabsList className="-mt-4 flex w-full flex-row border-b pt-2 text-muted-foreground text-sm">
+                    <TabsList className="flex w-full flex-row border-b text-muted-foreground text-sm md:-mt-4 md:pt-2">
                       <TabsTrigger
                         className="group flex min-h-12 w-1/2 items-center justify-center px-2 text-center hover:text-muted-foreground/80 data-[state=active]:shadow-[inset_0_-2px_0_0_hsl(var(--primary))]"
                         value="fields"
@@ -553,44 +594,32 @@ export const EnvelopeEditorFieldsPage = () => {
                       </h3>
 
                       <EnvelopeEditorFieldDragDrop
-                        onFieldSelect={() => setIsMobileFieldsPanelOpen(false)}
+                        selectedField={pendingPlacement?.kind === 'field' ? pendingPlacement.item.type : null}
                         selectedRecipientId={editorFields.selectedRecipient?.id ?? null}
-                        selectedEnvelopeItemId={currentEnvelopeItem?.id ?? null}
+                        onFieldSelect={(field) => {
+                          viewerControls.setFieldsVisibility('visible');
+                          setPendingPlacement({ kind: 'field', item: field });
+                        }}
+                        onPick={() => setIsMobileFieldsPanelOpen(false)}
                       />
 
                       {editorConfig.fields?.allowAIDetection && (
-                        <>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="mt-4 w-full"
-                            onClick={onDetectClick}
-                            disabled={envelope.status !== DocumentStatus.DRAFT}
-                            title={
-                              envelope.status !== DocumentStatus.DRAFT
-                                ? _(msg`You can only detect fields in draft envelopes`)
-                                : undefined
-                            }
-                          >
-                            <SparklesIcon className="mr-2 -ml-1 h-4 w-4" />
-                            <Trans>Detect with AI</Trans>
-                          </Button>
-
-                          <AiFieldDetectionDialog
-                            open={isAiFieldDialogOpen}
-                            onOpenChange={setIsAiFieldDialogOpen}
-                            onComplete={onFieldDetectionComplete}
-                            envelopeId={envelope.id}
-                            teamId={envelope.teamId}
-                          />
-
-                          <AiFeaturesEnableDialog
-                            open={isAiEnableDialogOpen}
-                            onOpenChange={setIsAiEnableDialogOpen}
-                            onEnabled={onAiFeaturesEnabled}
-                          />
-                        </>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="mt-4 w-full"
+                          onClick={onDetectClick}
+                          disabled={envelope.status !== DocumentStatus.DRAFT}
+                          title={
+                            envelope.status !== DocumentStatus.DRAFT
+                              ? _(msg`You can only detect fields in draft envelopes`)
+                              : undefined
+                          }
+                        >
+                          <SparklesIcon className="mr-2 -ml-1 h-4 w-4" />
+                          <Trans>Detect with AI</Trans>
+                        </Button>
                       )}
                     </section>
 
@@ -766,8 +795,12 @@ export const EnvelopeEditorFieldsPage = () => {
                         </h3>
 
                         <EnvelopeEditorContentDragDrop
-                          selectedEnvelopeItemId={currentEnvelopeItem.id}
-                          onContentSelect={() => setIsMobileFieldsPanelOpen(false)}
+                          selectedContent={pendingPlacement?.kind === 'content' ? pendingPlacement.item : null}
+                          onContentSelect={(content) => {
+                            viewerControls.setContentsVisibility('visible');
+                            setPendingPlacement({ kind: 'content', item: content });
+                          }}
+                          onPick={() => setIsMobileFieldsPanelOpen(false)}
                         />
                       </section>
 
@@ -801,7 +834,40 @@ export const EnvelopeEditorFieldsPage = () => {
                     </TabsContent>
                   )}
                 </Tabs>
-              </div>
+              </FieldsPanel>
+
+              {pendingPlacement?.kind === 'field' && editorFields.selectedRecipient && (
+                <EnvelopeEditorFieldPlacement
+                  selectedField={pendingPlacement.item.type}
+                  selectedRecipientId={editorFields.selectedRecipient.id}
+                  selectedEnvelopeItemId={currentEnvelopeItem.id}
+                  onFinish={cancelPlacement}
+                />
+              )}
+              {pendingPlacement?.kind === 'content' && (
+                <EnvelopeEditorContentPlacement
+                  selectedContent={pendingPlacement.item}
+                  selectedEnvelopeItemId={currentEnvelopeItem.id}
+                  onFinish={cancelPlacement}
+                />
+              )}
+              {editorConfig.fields?.allowAIDetection && (
+                <>
+                  <AiFieldDetectionDialog
+                    open={isAiFieldDialogOpen}
+                    onOpenChange={setIsAiFieldDialogOpen}
+                    onComplete={onFieldDetectionComplete}
+                    envelopeId={envelope.id}
+                    teamId={envelope.teamId}
+                  />
+
+                  <AiFeaturesEnableDialog
+                    open={isAiEnableDialogOpen}
+                    onOpenChange={setIsAiEnableDialogOpen}
+                    onEnabled={onAiFeaturesEnabled}
+                  />
+                </>
+              )}
             </>
           )}
         </div>
@@ -809,5 +875,62 @@ export const EnvelopeEditorFieldsPage = () => {
 
       <ContentImageUploadDialog.Root />
     </>
+  );
+};
+
+type FieldsPanelProps = {
+  isDesktop: boolean;
+  id: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  triggerRef: RefObject<HTMLButtonElement | null>;
+  children: ReactNode;
+};
+
+const FieldsPanel = ({ id, open, onOpenChange, triggerRef, children, isDesktop }: FieldsPanelProps) => {
+  useEffect(() => {
+    if (isDesktop && open) {
+      onOpenChange(false);
+    }
+  }, [isDesktop, open, onOpenChange]);
+
+  if (isDesktop) {
+    return (
+      <aside className="sticky top-0 h-full w-80 shrink-0 overflow-y-auto border-border border-l bg-background py-2">
+        {children}
+      </aside>
+    );
+  }
+
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-40 bg-black/25" />
+        <Dialog.Content
+          id={id}
+          aria-describedby={undefined}
+          className="slide-in-from-bottom-4 fixed inset-x-0 bottom-0 z-50 max-h-[78dvh] animate-in overflow-y-auto overscroll-contain rounded-t-xl border-t bg-background pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-xl duration-150 focus:outline-none motion-reduce:animate-none"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            triggerRef.current?.focus({ preventScroll: true });
+          }}
+        >
+          <div className="flex items-center justify-between px-4">
+            <Dialog.Title className="font-semibold text-base">
+              <Trans>Add to document</Trans>
+            </Dialog.Title>
+            <Dialog.Close asChild>
+              <Button variant="ghost" size="sm" className="size-10 p-0">
+                <XIcon className="size-4" />
+                <span className="sr-only">
+                  <Trans>Close</Trans>
+                </span>
+              </Button>
+            </Dialog.Close>
+          </div>
+          {children}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 };
